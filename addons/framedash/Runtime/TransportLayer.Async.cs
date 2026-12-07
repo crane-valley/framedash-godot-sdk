@@ -54,6 +54,8 @@ namespace Framedash
 					null,
 					events);
 			}
+			// The discard already dropped this batch; handing nothing back keeps it out of any requeue.
+			if (_sendingStopped) return Array.Empty<TelemetryEvent>();
 			return undelivered.ToArray();
 		}
 
@@ -66,6 +68,7 @@ namespace Framedash
 		{
 			try
 			{
+				if (_sendingStopped) return false;
 				// Fail closed: an endpoint that did not pass the security check disables
 				// the transport entirely (matches the UE5 SDK dropping batches). The error
 				// was already logged once at construction; stay quiet here to avoid spam.
@@ -80,26 +83,27 @@ namespace Framedash
 				// Cheap no-op on the normal (autoload / already-in-tree) path and on the
 				// SplitAndResend recursion. Returns false only if the owner never enters the
 				// tree within the cap (flush abandoned, fail-safe -- never hangs the guard).
-				if (!await EnsureOwnerInTree(flushElapsed))
+				bool ownerInTree = await EnsureOwnerInTree(flushElapsed);
+				if (_sendingStopped) return false;
+				if (!ownerInTree)
 				{
-					GD.PushError($"[Framedash] Owner node is not in the scene tree; dropping {events.Length} events.");
+					GD.PushError(TransportLog.FormatKeptForLaterFlush("Owner node is not in the scene tree", events.Length));
 					undelivered.AddRange(events);
 					return false;
 				}
 
 				// Shared flush budget: if an earlier chunk already spent the whole budget
-				// on a wedged endpoint, drop this chunk immediately rather than starting a
-				// fresh ladder. Those events are lost for this flush, but later flushes'
-				// buffered events still deliver -- "slow but delivering", not silent total
-				// loss.
+				// on a wedged endpoint, stop this chunk immediately rather than starting a
+				// fresh ladder; the caller requeues it for a later flush.
 				if (!_retryPolicy.HasBudgetRemaining((float)flushElapsed.Elapsed.TotalSeconds))
 				{
-					GD.PushError($"[Framedash] Flush budget exhausted; dropping {events.Length} events.");
+					GD.PushError(TransportLog.FormatKeptForLaterFlush("Flush budget exhausted", events.Length));
 					undelivered.AddRange(events);
 					return false;
 				}
 
 				EndpointAddressPlan plan = await GetDeliveryPlanAsync();
+				if (_sendingStopped) return false;
 				if (bootstrapState.TryStart(
 						(float)flushElapsed.Elapsed.TotalSeconds))
 				{
@@ -107,6 +111,7 @@ namespace Framedash
 						plan,
 						flushElapsed,
 						bootstrapState.StartedAtSeconds);
+					if (_sendingStopped) return false;
 				}
 				CorrectEventTimestamps(events);
 
@@ -198,6 +203,7 @@ namespace Framedash
 				float requestTimeout =
 					_retryPolicy.EffectiveRequestTimeoutSeconds((float)flushElapsed.Elapsed.TotalSeconds);
 				if (requestTimeout <= 0f) break;
+				if (_sendingStopped) return false;
 				_http.Timeout = requestTimeout;
 
 				Error err = _http.RequestRaw(
@@ -219,6 +225,7 @@ namespace Framedash
 				}
 
 				(Variant[] result, long responseCode) = await ReadResponseAsync();
+				if (_sendingStopped) return false;
 				RetryAction action = _retryPolicy.Classify(responseCode, attempt, events.Length);
 
 				switch (action)
@@ -238,7 +245,7 @@ namespace Framedash
 
 					case RetryAction.Fail:
 						// Permanent rejections must not poison the retry buffer forever.
-						GD.PushWarning($"[Framedash] Send permanently rejected (HTTP {responseCode}); dropping {events.Length} events: {ResponseText(result)}");
+						GD.PushWarning($"[Framedash] Send permanently rejected (HTTP {responseCode}); dropping {events.Length} events: {TransportLog.FormatResponseBody(ResponseText(result))}");
 						return false;
 
 					case RetryAction.Retry:
@@ -250,6 +257,7 @@ namespace Framedash
 						GD.PushWarning($"[Framedash] Retry {attempt + 1}/{_retryPolicy.MaxRetries} in {delay:F1}s (HTTP {responseCode})");
 						if (!await WaitBackoff(delay))
 						{
+							if (_sendingStopped) return false;
 							undelivered.AddRange(events);
 							return false;
 						}
@@ -257,7 +265,9 @@ namespace Framedash
 				}
 			}
 
-			GD.PushError($"[Framedash] Failed to send batch after {_retryPolicy.MaxRetries} retries. Dropping {events.Length} events.");
+			GD.PushError(TransportLog.FormatKeptForLaterFlush(
+				$"Failed to send batch after {_retryPolicy.MaxRetries} retries",
+				events.Length));
 			undelivered.AddRange(events);
 			return false;
 		}
@@ -297,6 +307,7 @@ namespace Framedash
 			float delay = CapToBudget(_retryPolicy.GetRetryDelaySeconds(attempt), flushElapsed);
 			GD.PushWarning($"[Framedash] Retry {attempt + 1}/{_retryPolicy.MaxRetries} in {delay:F1}s (request dispatch error {err})");
 			if (await WaitBackoff(delay)) return DispatchFailureOutcome.Retry;
+			if (_sendingStopped) return DispatchFailureOutcome.Fail;
 
 			undelivered.AddRange(events);
 			return DispatchFailureOutcome.Fail;
@@ -308,11 +319,12 @@ namespace Framedash
 				await _http.ToSignal(_http, HttpRequest.SignalName.RequestCompleted);
 			ObserveServerTime(result);
 
-			long responseCode = result[1].AsInt64();
-			// An incomplete request must follow the retryable network-error path, even
-			// when Godot surfaces a stale HTTP status alongside the transport failure.
-			if (result[0].AsInt64() != (long)HttpRequest.Result.Success)
-				responseCode = 0;
+			long requestResult = result[0].AsInt64();
+			long responseCode = RetryPolicy.EffectiveStatusCode(
+				requestResult == (long)HttpRequest.Result.Success,
+				requestResult == (long)HttpRequest.Result.RedirectLimitReached
+					|| requestResult == (long)HttpRequest.Result.BodySizeLimitExceeded,
+				result[1].AsInt64());
 			return (result, responseCode);
 		}
 
@@ -338,6 +350,7 @@ namespace Framedash
 						(float)flushElapsed.Elapsed.TotalSeconds,
 						bootstrapStartedAtSeconds);
 				if (requestTimeout <= 0f) return false;
+				if (_sendingStopped) return false;
 				_http.Timeout = requestTimeout;
 
 				Error err = _http.RequestRaw(
@@ -349,6 +362,7 @@ namespace Framedash
 
 				Variant[] result =
 					await _http.ToSignal(_http, HttpRequest.SignalName.RequestCompleted);
+				if (_sendingStopped) return false;
 				ObserveServerTime(result);
 				if (HasFreshServerTimeObservation) return true;
 			}
@@ -384,6 +398,8 @@ namespace Framedash
 
 			string host = new Uri(_endpointUrl).Host;
 			var (ipv4, ipv6) = await ResolveBothAsync(host);
+			// A discard during the lookup has freed _http; the caller drops this plan.
+			if (_sendingStopped) return EndpointAddressPlanner.Build(_endpointUrl, null, null);
 			_plan = EndpointAddressPlanner.Build(_endpointUrl, ipv4, ipv6);
 
 			if (!_plan.IsPassthrough)
@@ -524,8 +540,8 @@ namespace Framedash
 		// owner is not (yet) inside the tree: the auto-create fallback (no plugin autoload)
 		// parents the SDK node via a DEFERRED AddChild, so during the same-frame first flush
 		// GetTree() is null -- bailing there would silently drop events, and the main-loop
-		// tree still drives a main-thread SceneTreeTimer. Returns false only when there is no
-		// running main loop at all (tool/headless teardown) -> caller aborts.
+		// tree still drives a main-thread SceneTreeTimer. Returns false when there is no running
+		// main loop (tool/headless teardown) or a discard stopped sending meanwhile -> caller aborts.
 		private async Task<bool> WaitBackoff(float seconds)
 		{
 			// Guard against a freed owner (scene change / exit) before dereferencing it:
@@ -548,7 +564,7 @@ namespace Framedash
 			await _owner.ToSignal(
 				tree.CreateTimer(seconds, processAlways: true, processInPhysics: false, ignoreTimeScale: true),
 				SceneTreeTimer.SignalName.Timeout);
-			return true;
+			return !_sendingStopped;
 		}
 
 		// Split a batch in half and resend both children under the SAME shared flush
@@ -578,6 +594,7 @@ namespace Framedash
 				undelivered,
 				rootEvents,
 				bootstrapState);
+			if (_sendingStopped) return false;
 			bool second = await SendBatchInternal(
 				secondHalf,
 				flushElapsed,

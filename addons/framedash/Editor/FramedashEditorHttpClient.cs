@@ -11,6 +11,8 @@ namespace Framedash.Editor
 {
     internal sealed class FramedashEditorHttpClient
     {
+        private static bool _environmentKeyRefusalLogged;
+
         private readonly EditorPlugin _owner;
         private HttpRequest? _request;
         private Action<bool, long, string, string>? _completion;
@@ -184,15 +186,16 @@ namespace Framedash.Editor
                 return false;
             }
 
-            baseUrl = (settings.ApiBaseUrl ?? "").Trim();
-            while (baseUrl.EndsWith("/", StringComparison.Ordinal))
-            {
-                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
-            }
-            apiKey = FramedashEditorLogic.ResolveReadApiKey(
-                settings.ReadApiKey,
-                System.Environment.GetEnvironmentVariable(
-                    "FRAMEDASH_ANALYTICS_API_KEY"));
+            FramedashEditorLogic.RequestTarget target =
+                FramedashEditorLogic.ResolveRequestTarget(
+                    settings.ReadApiKey,
+                    System.Environment.GetEnvironmentVariable(
+                        FramedashEditorLogic.ReadApiKeyEnvironmentVariable),
+                    settings.ApiBaseUrl,
+                    System.Environment.GetEnvironmentVariable(
+                        FramedashEditorLogic.ApiBaseUrlEnvironmentVariable));
+            baseUrl = target.BaseUrl;
+            apiKey = target.ApiKey;
             projectId = (settings.ProjectId ?? "").Trim();
 
             if (baseUrl.Length == 0)
@@ -203,6 +206,18 @@ namespace Framedash.Editor
             if (!EndpointSecurity.IsEndpointTransportSecure(baseUrl))
             {
                 error = "The API base URL is not secure. Use HTTPS, or HTTP only for canonical localhost.";
+                return false;
+            }
+            if (target.EnvironmentKeyRefused)
+            {
+                if (!_environmentKeyRefusalLogged)
+                {
+                    _environmentKeyRefusalLogged = true;
+                    GD.PushWarning(
+                        "[Framedash] "
+                        + FramedashEditorLogic.EnvironmentKeyRefusedMessage);
+                }
+                error = FramedashEditorLogic.EnvironmentKeyRefusedMessage;
                 return false;
             }
             if (apiKey.Length == 0)

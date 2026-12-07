@@ -110,6 +110,15 @@ namespace Framedash
             return events != null && events.Length > 0;
         }
 
+        public static int UndeliveredCount(TelemetryEvent[][]? undelivered)
+        {
+            if (undelivered == null) return 0;
+            int count = 0;
+            for (int i = 0; i < undelivered.Length; i++)
+                if (undelivered[i] != null) count += undelivered[i].Length;
+            return count;
+        }
+
         public static bool AllDelivered(TelemetryEvent[][]? undelivered)
         {
             if (undelivered == null) return false;

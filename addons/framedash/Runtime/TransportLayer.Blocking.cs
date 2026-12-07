@@ -54,10 +54,14 @@ namespace Framedash
 				out bool anyPermanentDrop,
 				out bool _,
 				asyncCanResume: false);
-			if (anyPermanentDrop) return false;
-			for (int i = 0; i < undelivered.Length; i++)
-				if (undelivered[i] != null && undelivered[i].Length > 0) return false;
-			return true;
+			int lost = FlushBlockingPolicy.UndeliveredCount(undelivered);
+			if (lost > 0)
+			{
+				GD.PushError(TransportLog.FormatDropped(
+					$"Shutdown drain could not confirm delivery within {budgetMs} ms",
+					lost));
+			}
+			return !anyPermanentDrop && lost == 0;
 		}
 
 		/// <summary>
@@ -182,7 +186,6 @@ namespace Framedash
 			if (events.Length == 0) return true;
 			if (elapsed.ElapsedMilliseconds >= budgetMs)
 			{
-				GD.PushError($"[Framedash] Shutdown drain budget exhausted; dropping {events.Length} events.");
 				undelivered.AddRange(events);
 				return false;
 			}
@@ -224,7 +227,6 @@ namespace Framedash
 			// added on top of an already-overrun serialize).
 			if (elapsed.ElapsedMilliseconds >= budgetMs)
 			{
-				GD.PushError($"[Framedash] Shutdown drain budget exhausted; dropping {events.Length} events.");
 				undelivered.AddRange(events);
 				return false;
 			}
@@ -296,7 +298,7 @@ namespace Framedash
 		{
 			if (!BlockingRequestTarget.TryParse(_endpointUrl, out var target))
 			{
-				GD.PushError($"[Framedash] Shutdown drain could not parse endpoint; dropping {eventCount} events.");
+				GD.PushError("[Framedash] Blocking send could not parse the endpoint.");
 				return BlockingSendOutcome.TransientFail;
 			}
 
@@ -389,7 +391,7 @@ namespace Framedash
 					GD.PushWarning($"[Framedash] Blocking send permanently rejected (HTTP {code}); dropping {eventCount} events.");
 					return BlockingSendOutcome.PermanentDrop;
 				}
-				GD.PushWarning($"[Framedash] Blocking send failed (HTTP {code}); keeping {eventCount} events for retry.");
+				GD.PushWarning($"[Framedash] Blocking send failed (HTTP {code}).");
 				return BlockingSendOutcome.TransientFail;
 			}
 			finally

@@ -305,18 +305,20 @@ namespace Framedash.Editor
                         }
 
                         List<FramedashEditorLogic.HeatmapCell> loadedCells =
-                            cells ?? new List<FramedashEditorLogic.HeatmapCell>();
+                            FramedashEditorLogic.SelectRenderableCells(
+                                cells,
+                                selectedMap,
+                                cellSize,
+                                out int droppedCells);
                         _overlay.SetData(
                             selectedMap,
                             loadedCells,
                             cellSize,
                             _settings.OverlayOpacity);
                         SetStatus(
-                            loadedCells.Count == 10000
-                                ? "Loaded 10000 cells. Results may be truncated at the API limit of 10,000 cells."
-                                : "Loaded "
-                                    + loadedCells.Count
-                                    + " heatmap cell(s).");
+                            FramedashEditorLogic.BuildHeatmapLoadedStatus(
+                                loadedCells.Count,
+                                droppedCells));
                         UpdateUiState();
                     });
                 });
@@ -422,7 +424,7 @@ namespace Framedash.Editor
             return FramedashEditorLogic.ResolveReadApiKey(
                 _settings.ReadApiKey,
                 System.Environment.GetEnvironmentVariable(
-                    "FRAMEDASH_ANALYTICS_API_KEY"));
+                    FramedashEditorLogic.ReadApiKeyEnvironmentVariable));
         }
 
         private void Persist()
@@ -440,7 +442,7 @@ namespace Framedash.Editor
                 string.IsNullOrWhiteSpace(_settings.ReadApiKey)
                 && !string.IsNullOrWhiteSpace(
                     System.Environment.GetEnvironmentVariable(
-                        "FRAMEDASH_ANALYTICS_API_KEY"));
+                        FramedashEditorLogic.ReadApiKeyEnvironmentVariable));
         }
 
         private void UpdateMapOptions()

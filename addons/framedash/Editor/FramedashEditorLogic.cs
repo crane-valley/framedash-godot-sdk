@@ -15,6 +15,137 @@ namespace Framedash.Editor.Logic
             return configured.Length > 0 ? configured : (environmentValue ?? "").Trim();
         }
 
+        public const string DefaultApiBaseUrl = "https://app.framedash.dev";
+        public const string ReadApiKeyEnvironmentVariable = "FRAMEDASH_ANALYTICS_API_KEY";
+        public const string ApiBaseUrlEnvironmentVariable = "FRAMEDASH_API_BASE_URL";
+        public const string EnvironmentKeyRefusedMessage =
+            "FRAMEDASH_ANALYTICS_API_KEY is not sent to an API base URL that comes from project settings. "
+            + "Enter the read API key in the heatmap settings, or set FRAMEDASH_API_BASE_URL to the base URL "
+            + "before launching the editor.";
+
+        public const int MaxHeatmapCells = 10000;
+        public const double MaxHeatmapWorldCoordinate = 1e9;
+
+        public readonly struct RequestTarget
+        {
+            public RequestTarget(string baseUrl, string apiKey, bool environmentKeyRefused)
+            {
+                BaseUrl = baseUrl;
+                ApiKey = apiKey;
+                EnvironmentKeyRefused = environmentKeyRefused;
+            }
+
+            public string BaseUrl { get; }
+            public string ApiKey { get; }
+            public bool EnvironmentKeyRefused { get; }
+        }
+
+        // A project-local settings file can be changed by anyone who can change the project
+        // (a cloned repository, a pulled commit), while the environment key belongs to the
+        // developer's machine: it only follows a destination the same machine chose.
+        public static RequestTarget ResolveRequestTarget(
+            string configuredReadApiKey,
+            string environmentReadApiKey,
+            string configuredApiBaseUrl,
+            string environmentApiBaseUrl)
+        {
+            string environmentBaseUrl = NormalizeBaseUrl(environmentApiBaseUrl);
+            bool baseUrlFromEnvironment = environmentBaseUrl.Length > 0;
+            string baseUrl = baseUrlFromEnvironment
+                ? environmentBaseUrl
+                : NormalizeBaseUrl(configuredApiBaseUrl);
+
+            string configuredKey = (configuredReadApiKey ?? "").Trim();
+            if (configuredKey.Length > 0)
+            {
+                return new RequestTarget(baseUrl, configuredKey, false);
+            }
+
+            string environmentKey = (environmentReadApiKey ?? "").Trim();
+            if (environmentKey.Length == 0
+                || baseUrlFromEnvironment
+                || FramedashEditorEndpointSecurity.IsSameOrigin(baseUrl, DefaultApiBaseUrl))
+            {
+                return new RequestTarget(baseUrl, environmentKey, false);
+            }
+            return new RequestTarget(baseUrl, "", true);
+        }
+
+        private static string NormalizeBaseUrl(string value)
+        {
+            string baseUrl = (value ?? "").Trim();
+            while (baseUrl.EndsWith("/", StringComparison.Ordinal))
+            {
+                baseUrl = baseUrl.Substring(0, baseUrl.Length - 1);
+            }
+            return baseUrl;
+        }
+
+        public static List<HeatmapCell> SelectRenderableCells(
+            IReadOnlyList<HeatmapCell> cells,
+            MapInfo map,
+            double cellSize,
+            out int droppedCount)
+        {
+            droppedCount = 0;
+            var kept = new List<HeatmapCell>();
+            if (cells == null)
+            {
+                return kept;
+            }
+            for (int i = 0; i < cells.Count; i++)
+            {
+                HeatmapCell cell = cells[i];
+                if (kept.Count >= MaxHeatmapCells || !IsRenderableCell(cell, map, cellSize))
+                {
+                    droppedCount++;
+                    continue;
+                }
+                kept.Add(cell);
+            }
+            return kept;
+        }
+
+        public static string BuildHeatmapLoadedStatus(int loadedCount, int droppedCount)
+        {
+            string status = loadedCount == MaxHeatmapCells
+                ? "Loaded 10000 cells. Results may be truncated at the API limit of 10,000 cells."
+                : "Loaded " + loadedCount.ToString(CultureInfo.InvariantCulture) + " heatmap cell(s).";
+            if (droppedCount > 0)
+            {
+                status += " Dropped " + droppedCount.ToString(CultureInfo.InvariantCulture)
+                    + " cell(s) over the 10,000-cell limit or with invalid values or bounds.";
+            }
+            return status;
+        }
+
+        // The drawn box also depends on the map's world bounds, which are server data too, so
+        // the box is checked and not only the cell's own coordinates.
+        private static bool IsRenderableCell(HeatmapCell cell, MapInfo map, double cellSize)
+        {
+            if (cell == null
+                || !IsWorldCoordinate(cell.X)
+                || !IsWorldCoordinate(cell.Y)
+                || (cell.Z.HasValue && !IsWorldCoordinate(cell.Z.Value))
+                || !IsFinite(cell.Weight))
+            {
+                return false;
+            }
+            HeatmapRenderCell box =
+                FramedashHeatmapGeometry.BuildHeatmapRenderCell(cell, map, cellSize, 0);
+            return IsWorldCoordinate(box.Rect.MinX)
+                && IsWorldCoordinate(box.Rect.MinY)
+                && IsWorldCoordinate(box.Rect.MaxX)
+                && IsWorldCoordinate(box.Rect.MaxY)
+                && IsWorldCoordinate(box.CenterZ)
+                && box.Rect.MinX <= box.Rect.MaxX && box.Rect.MinY <= box.Rect.MaxY;
+        }
+
+        private static bool IsWorldCoordinate(double value)
+        {
+            return IsFinite(value) && Math.Abs(value) <= MaxHeatmapWorldCoordinate;
+        }
+
         public static string[] BuildMapNames(IReadOnlyList<MapInfo> maps)
         {
             int mapCount = maps?.Count ?? 0;

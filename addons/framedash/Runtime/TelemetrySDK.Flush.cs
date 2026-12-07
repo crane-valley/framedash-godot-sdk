@@ -41,9 +41,9 @@ namespace Framedash
                 // window small so later flushes are not starved. The discard documents
                 // the intentional non-await. Retain the batch so a shutdown that races
                 // this unconfirmed send can resend it via the blocking drain.
-                var batch = _buffer.DequeueAll();
+                var batch = _buffer.DequeueLeading(FlushChunkPolicy.BudgetBytes(_flushPolicy.MaxPayloadBytes));
                 _inFlightBatch = batch;
-                _ = FlushAsync(batch, _flushGate.Generation);
+                _ = FlushAsync(batch, _flushGate.Generation, drainRemaining: _buffer.Count > 0);
             }
             catch (Exception e)
             {
@@ -56,7 +56,7 @@ namespace Framedash
         // Async void would let an exception escape to the synchronization context;
         // returning Task with a try/catch keeps the SDK fail-safe even though the
         // caller discards the task.
-        private async Task FlushAsync(TelemetryEvent[] events, int generation)
+        private async Task FlushAsync(TelemetryEvent[] events, int generation, bool drainRemaining)
         {
             // The events this send could NOT confirm delivered. On an exception the whole
             // batch is treated as undelivered (nothing was confirmed). A split send reports
@@ -84,11 +84,12 @@ namespace Framedash
                     // delivered child. Baseline dropped failed async batches outright;
                     // re-buffering the failed subset is the at-least-once improvement (a
                     // resent event can only duplicate if its original POST actually reached
-                    // ingest -- accepted trade-off). No _flushRequested nudge: let the normal
+                    // ingest -- accepted trade-off). No nudge after a failure: let the normal
                     // interval retry so a wedged endpoint cannot cause a per-frame reflush storm.
                     _inFlightBatch = null;
                     TelemetryEvent[] requeue = FlushBlockingPolicy.ResolvedRequeue(undelivered);
                     if (requeue.Length > 0) RequeueEvents(requeue);
+                    else if (drainRemaining && _buffer.Count > 0) _flushRequested = true;
                 }
                 // The gate release is UNCONDITIONAL (success or failure) so a failed send can
                 // never wedge the single-flight guard; only the retention above is
@@ -208,6 +209,14 @@ namespace Framedash
                 if (FlushBlockingPolicy.ShouldRetainInFlight(hasBuffered, hasInFlight, undelivered))
                 {
                     _inFlightBatch = inFlight;
+                }
+
+                int unconfirmed = FlushBlockingPolicy.UndeliveredCount(undelivered);
+                if (unconfirmed > 0)
+                {
+                    GD.PushWarning(TransportLog.FormatKeptForLaterFlush(
+                        $"Blocking flush could not confirm delivery within {budgetMs} ms",
+                        unconfirmed));
                 }
 
                 // A permanent rejection also fails the result even though its events were
@@ -356,10 +365,11 @@ namespace Framedash
             {
                 switch (what)
                 {
-                    // App moved to background (mobile) — flush so a backgrounded/killed
-                    // app does not lose buffered events. Unity: OnApplicationPause(true).
+                    // App moved to background (mobile). An async send cannot progress while the
+                    // app is suspended and Godot has no offline queue, so attempt a bounded
+                    // blocking delivery; unconfirmed events stay buffered for after resume.
                     case (int)NotificationApplicationPaused:
-                        Flush();
+                        FlushBlocking(PauseFlushBudgetMs);
                         break;
 
                     // The window/OS requested a close. This is NOT necessarily terminal:

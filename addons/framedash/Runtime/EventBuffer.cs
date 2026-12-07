@@ -32,6 +32,7 @@ namespace Framedash
 
         public void Enqueue(TelemetryEvent evt)
         {
+            int droppedSoFar = 0;
             lock (_lock)
             {
                 _buffer[_tail] = evt;
@@ -41,16 +42,40 @@ namespace Framedash
                 {
                     _head = (_head + 1) % _buffer.Length;
                     _droppedCount++;
-
-                    if (_droppedCount % DropLogInterval == 1)
-                    {
-                        GD.PushWarning($"[Framedash] Event buffer full — {_droppedCount} event(s) dropped so far.");
-                    }
+                    if (_droppedCount % DropLogInterval == 1) droppedSoFar = _droppedCount;
                 }
                 else
                 {
                     _count++;
                 }
+            }
+
+            // Loggers run synchronously and a game logger may call Track, which takes this lock.
+            if (droppedSoFar > 0)
+            {
+                GD.PushWarning($"[Framedash] Event buffer full - {droppedSoFar} event(s) dropped so far.");
+            }
+        }
+
+        public TelemetryEvent[] DequeueLeading(long maxEstimatedBytes)
+        {
+            lock (_lock)
+            {
+                if (_count == 0) return System.Array.Empty<TelemetryEvent>();
+
+                int taken = FlushChunkPolicy.LeadingCount(_buffer, _head, _count, maxEstimatedBytes);
+                var result = new TelemetryEvent[taken];
+                for (int i = 0; i < taken; i++)
+                {
+                    int idx = (_head + i) % _buffer.Length;
+                    result[i] = _buffer[idx];
+                    _buffer[idx] = default;
+                }
+
+                _head = (_head + taken) % _buffer.Length;
+                _count -= taken;
+
+                return result;
             }
         }
 
