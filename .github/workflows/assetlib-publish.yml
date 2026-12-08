@@ -146,6 +146,9 @@ jobs:
             echo "::error::Login to the Asset Library failed (no token returned). Check ASSETLIB_USERNAME / ASSETLIB_PASSWORD."
             exit 1
           fi
+          # This mirror's logs are public and the token is not a registered secret, so
+          # mask it before any later command can print it.
+          echo "::add-mask::$TOKEN"
 
           # For an existing asset all fields are optional; submitting only the two
           # changed fields creates a pending edit (moderator-approved before it
@@ -156,7 +159,10 @@ jobs:
                 --data @- "$API_BASE/asset/$ASSET_ID")
           EDIT_ID=$(echo "$RESPONSE" | jq -r '.id // ""')
           if [ -z "$EDIT_ID" ]; then
-            echo "::error::Edit submission was rejected: $RESPONSE"
+            # Only the API's error field: these logs are public, and a raw body can
+            # echo the submitted JSON, which carries the token.
+            REASON=$(echo "$RESPONSE" | jq -r '.error // "no error field in the response"' 2>/dev/null || true)
+            echo "::error::Edit submission was rejected: ${REASON:-response was not JSON}"
             exit 1
           fi
           echo "Submitted AssetLib edit $EDIT_ID for asset $ASSET_ID (pending moderation)."

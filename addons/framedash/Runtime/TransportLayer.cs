@@ -22,6 +22,7 @@ namespace Framedash
 		private readonly int _maxPayloadBytes;
 		private readonly RetryPolicy _retryPolicy;
 		private readonly bool _disabled;
+		private volatile bool _sendingStopped;
 		private sealed class ServerTimeObservation
 		{
 			internal readonly long ServerTimeUs;
@@ -130,6 +131,11 @@ namespace Framedash
 			}
 		}
 
+		// A response body is only ever logged, and only its first characters. HttpRequest
+		// drops the whole body once this is exceeded, so the limit sits well above the logged
+		// prefix to keep an ordinary error page readable.
+		private const int ResponseBodyLimitBytes = 64 * 1024;
+
 		public TransportLayer(Node owner, string endpointUrl, string apiKey, string sdkVersion,
 			int maxPayloadBytes, int httpTimeoutSeconds, int maxRetries, bool verboseLogging)
 		{
@@ -168,6 +174,7 @@ namespace Framedash
 			// Eyeballs, so an IPv6 blackhole wedges the connect for the whole timeout.
 			_http.Timeout = _retryPolicy.HttpTimeoutSeconds;
 			_http.MaxRedirects = 0;
+			_http.BodySizeLimit = ResponseBodyLimitBytes;
 			// Keep processing even when the SceneTree is paused so a pause-menu flush or a
 			// quit-while-paused still completes its HTTP request instead of stalling.
 			_http.ProcessMode = Node.ProcessModeEnum.Always;
@@ -182,6 +189,14 @@ namespace Framedash
 			{
 				_http.QueueFree();
 			}
+		}
+
+		internal void StopSending()
+		{
+			_sendingStopped = true;
+			Volatile.Write(ref _preparedAsyncBatch, null);
+			// RequestRaw only starts connecting; HTTPRequest writes the request on a later frame.
+			if (GodotObject.IsInstanceValid(_http)) _http.CancelRequest();
 		}
 
 		private void ObserveServerTime(Variant[] result)

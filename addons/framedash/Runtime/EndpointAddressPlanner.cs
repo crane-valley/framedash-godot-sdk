@@ -152,7 +152,7 @@ namespace Framedash
             {
                 Host = family == IpFamily.IPv6 ? "[" + StripBrackets(ipLiteral) + "]" : ipLiteral,
             };
-            return builder.Uri.ToString();
+            return builder.Uri.AbsoluteUri;
         }
 
         /// <summary>

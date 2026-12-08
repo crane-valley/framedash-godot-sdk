@@ -27,7 +27,7 @@ namespace Framedash
         // (10s) bound the worst-case flush wall-time to ~33s (see WorstCaseTotalSeconds), so a
         // wedged endpoint degrades to "slow but delivering" instead of silent total data loss:
         // later flushes (perf heartbeats, session_end, the shutdown flush) are not starved, and
-        // the "Dropping N events" log is reachable within a realistic session.
+        // the retries-exhausted log is reachable within a realistic session.
         public const int DefaultMaxRetries = 3;
         public const float DefaultBaseDelaySeconds = 1f;
         public const float DefaultHttpTimeoutSeconds = 10f;
@@ -233,6 +233,18 @@ namespace Framedash
             return requestTimeout < remainingBootstrap
                 ? requestTimeout
                 : remainingBootstrap;
+        }
+
+        /// <summary>
+        /// HttpRequest reports a 301/302 it refused to follow, and a body over its size limit,
+        /// as failed requests although the server's status line arrived. Those keep that status
+        /// so they are classified like any other response; every other failed request is a
+        /// network error (0), even when Godot surfaces a stale status next to it.
+        /// </summary>
+        public static long EffectiveStatusCode(bool succeeded, bool statusReceived, long reportedStatusCode)
+        {
+            if (succeeded) return reportedStatusCode;
+            return statusReceived && reportedStatusCode >= 100 ? reportedStatusCode : 0;
         }
 
         public RetryAction Classify(long httpStatusCode, int attempt, int eventCount)

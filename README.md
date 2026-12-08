@@ -22,7 +22,7 @@ Godot 4.3+ C# addon for collecting game telemetry and sending it to the Framedas
 
 ## Installation
 
-1. Copy the mirror repository's `addons/framedash/` folder into your Godot project's `res://addons/` folder so it lands at `res://addons/framedash/`. Once the SDK is listed in the Godot Asset Library, you can instead install it from the editor's **AssetLib** tab.
+1. Copy the mirror repository's `addons/framedash/` folder into your Godot project's `res://addons/` folder so it lands at `res://addons/framedash/`. You can instead install it from the editor's **AssetLib** tab (see the [Godot Asset Library](https://godotengine.org/asset-library/asset/5355) listing).
 2. Build the project before enabling the plugin (**Build** in the editor or `dotnet build`). The addon's C# `EditorPlugin` (`FramedashEditorPlugin.cs`) compiles into your project's own assembly, and Godot cannot enable or instantiate it until that type exists.
 3. Open **Project > Project Settings > Plugins** and enable **Framedash Telemetry SDK**.
 
@@ -57,7 +57,10 @@ per-cell physics traces.
    write-only ingest key.
 2. Enter the read key, Framedash project ID, and API base URL in the dock. As an
    alternative to typing the key, set `FRAMEDASH_ANALYTICS_API_KEY` before
-   launching Godot.
+   launching Godot. A key from the environment is sent only to
+   `https://app.framedash.dev` or to a base URL set through
+   `FRAMEDASH_API_BASE_URL`, which overrides the dock field; for any other base
+   URL, type the key into the dock.
 3. Select the time range and cell size, then choose **Refresh Maps**.
 4. Select a map and choose **Fetch Heatmap**.
 5. Enable **Show** and use **Frame Heatmap** to focus the 3D editor camera.
@@ -101,7 +104,9 @@ The SDK requests a flush at 100 buffered events, after 30 seconds, or when its
 payload estimate reaches 102,400 bytes. The estimate is a fixed 500 bytes per
 event; it does not measure attribute text, encoded Protobuf, or gzip bytes.
 With the defaults, the 100-event trigger fires before the size estimate reaches
-its limit.
+its limit. For example, 80 attribute-heavy events still count as 40,000 estimated
+bytes even when their encoded payload is larger than 100 KiB. Transport separately
+splits oversized serialized requests to respect its payload limit.
 
 ## Performance Collection
 
@@ -261,7 +266,7 @@ Framedash.TelemetrySDK.Instance.RemoveEventSamplingRate("ai_pathfind_step");    
 
 Automatic events (`session_start`, `perf_heartbeat`) bypass sampling.
 
-> **Configuration is code-first.** The plugin registers a *script* autoload, which Godot instantiates from `TelemetrySDK.cs` using the code defaults — its `[Export]` fields are **not** editable from Project Settings, so configure the SDK by calling `TelemetrySDK.Initialize(...)` (typically from an early `_Ready()`). The `[Export]` fields (API key, endpoint, sampling rate, capture-camera-rotation, etc.) become editable only if you instead add the `TelemetrySDK` script to a node in a scene you control (for example, your own autoload scene) and set them in the inspector there; if you set `ApiKey` that way, the node auto-initializes in `_Ready()` with no code.
+> **Configuration is code-first.** The plugin registers a *script* autoload, which Godot instantiates from `TelemetrySDK.cs` using the code defaults — its `[Export]` fields are **not** editable from Project Settings, so configure the SDK by calling `TelemetrySDK.Initialize(...)` (typically from an early `_Ready()`). The `[Export]` fields (API key, endpoint, sampling rate, capture-camera-rotation, etc.) become editable only if you instead add the `TelemetrySDK` script to a node in a scene you control (for example, your own autoload scene) and set them in the inspector there; if you set `ApiKey` that way, the SDK initializes from that node's settings with no code. With the plugin enabled, its **Framedash** autoload stays the SDK instance and your node is freed: a code `Initialize(...)` call wins, and otherwise the node's settings (when it has an `ApiKey`) initialize the autoload through a deferred call at the end of the frame the node enters, so `Track` calls made before that (for example in the main scene's `_Ready()`) are dropped with the not-initialized warning; initialize from code or an autoload if events that early matter. A node whose settings are not used logs a warning.
 
 ### 6. Automated profiling sessions (CI)
 
@@ -346,6 +351,103 @@ budget elapses. Guarantees:
 
 Call it only from the main thread; an off-main-thread call logs a warning and
 returns `false` instead of blocking.
+
+## Collecting Only After Consent
+
+The SDK collects nothing until it is initialized, so a game that needs the
+player's consent first initializes it after the player has agreed:
+
+- Leave **Api Key** empty on the `Framedash` autoload (the default). An
+  autoload with a key initializes itself in `_Ready()`; one without a key does
+  not, and there is no environment-variable fallback.
+- Call `TelemetrySDK.Initialize(apiKey)` once the player has consented.
+
+Until then there is no session and no request is made. Calls made before that
+drop their input (`Track()` logs a warning). Godot has no offline queue.
+
+To stop collection and discard buffered data after initialization, see
+[Handling Consent Withdrawal](#handling-consent-withdrawal).
+
+## Handling Consent Withdrawal
+
+If a player withdraws consent while the game is running, call
+`ShutdownAndDiscard()` to end the session and drop unsent telemetry:
+
+```csharp
+// Store the player's consent choice in game settings:
+SaveConsentChoice(consentGranted: false);
+
+// Stop any game worker-thread Track() calls before discarding:
+StopWorkerTelemetryThreads();
+
+bool success = Framedash.TelemetrySDK.Instance.ShutdownAndDiscard();
+if (!success)
+{
+    // The call was refused (for example called off the main thread, or the SDK
+    // was not initialized) or an internal error occurred. Keep consent withdrawn,
+    // prevent initialization, resolve the refusal condition, and retry on the
+    // main thread.
+}
+```
+
+### What It Does
+
+- Ends the active telemetry session synchronously on the main thread (unlike
+  `Shutdown()`, which is deferred when called off the main thread,
+  `ShutdownAndDiscard()` returns `false` off the main thread).
+- Discards buffered events and batches still owned by the SDK, and stops new
+  sends synchronously; requests already handed to the network may still
+  complete.
+- A send already parked on a timer at the time of the discard (retry backoff,
+  DNS poll, or scene-tree entry poll) holds its batch in memory until that
+  timer fires (normally within the retry delay, capped by the flush budget of
+  about 33 seconds at the default retry policy, but longer while the app is
+  suspended or not processing frames), then returns without sending.
+- If an initialization requested before the autoload entered the scene tree is
+  still pending, cancels that request and returns `true`.
+- Sets the shutdown latch and clears the stored `ApiKey` property so that the
+  autoload node will not re-initialize itself in a later `_Ready()`.
+- Godot has no offline persistence queue, so there are no queue files on disk to
+  delete, and there is no `DeleteOfflineQueue` method.
+
+The normal `Shutdown()` method is unchanged: it ends the session but still
+sends buffered events.
+
+### Return Value
+
+`ShutdownAndDiscard()` returns `true` when teardown completes successfully or
+when a pending autoload initialization request is cancelled. It returns `false`
+when refused (called off the main thread, SDK is not initialized with no pending
+initialization, or a discard is already running) or if an internal error occurs.
+
+If `ShutdownAndDiscard()` returns `false`, keep consent withdrawn, prevent
+initialization, and resolve the refusal (for example, call from the main thread)
+or internal error before retrying on the main thread.
+
+### Startup While Consent Is Withdrawn
+
+The SDK does not persist consent state across game restarts; your game must store
+the player's consent choice. While consent is withdrawn:
+
+- Keep **Api Key** empty on the `Framedash` autoload node so that it does not
+  initialize in `_Ready()`.
+- Do not call `TelemetrySDK.Initialize(...)`.
+- When the player grants consent again later, calling `TelemetrySDK.Initialize(...)`
+  starts a new session that sends only new events collected after that point.
+
+### Boundaries and Limitations
+
+- **Main thread only:** Must be called from Godot's main thread. Calls from other
+  threads log a warning and return `false`.
+- **Network handoff:** A request already handed to the network stack before the
+  call may still complete transmission. Requests left by an
+  earlier session that ended with the normal shutdown (`Shutdown()`) are not
+  cancelled by this call.
+- **Concurrent threads:** Discard does not stop concurrent tracking calls from
+  other threads. Stop your game's worker-thread calls before calling
+  `ShutdownAndDiscard()`. Calls made after discard returns record nothing.
+- **Log handlers:** Never call `ShutdownAndDiscard()` from a Godot log handler or
+  custom message callback that receives SDK output.
 
 ## Local Development
 

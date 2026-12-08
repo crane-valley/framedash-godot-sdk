@@ -48,7 +48,7 @@ namespace Framedash.Editor
             _apiBaseUrl = AddLineField(
                 connectionGrid,
                 "API Base URL",
-                "Framedash app origin. HTTPS is required except for canonical localhost.",
+                "Framedash app origin. HTTPS is required except for canonical localhost. FRAMEDASH_API_BASE_URL from the Godot process overrides this field.",
                 secret: false);
             _projectId = AddLineField(
                 connectionGrid,

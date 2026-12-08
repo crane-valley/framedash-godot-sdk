@@ -6,6 +6,116 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-07
+
+### Added
+
+- `TelemetrySDK.ShutdownAndDiscard()` to shut down the session, discard buffered
+  events and batches still owned by the SDK, and stop new sends synchronously
+  (requests already handed to the network may still complete); a send parked on
+  a timer (retry backoff, DNS poll, scene-tree entry poll) holds its batch in
+  memory until the timer fires (normally within the retry delay, capped by the
+  flush budget of about 33 seconds at the default retry policy, but longer while
+  the app is suspended or not processing frames) and then returns without
+  sending. See [Handling Consent
+  Withdrawal](README.md#handling-consent-withdrawal) in the README for details.
+  The existing `Shutdown()` method is unchanged and no overload was added.
+
+### Changed
+
+- Clarified that automatic-flush payload bytes are estimated at 500 bytes per
+  event, separately from encoded transport limits. Runtime behavior is unchanged.
+- `perf_heartbeat` no longer measures the frame that crosses the 10-second
+  heartbeat boundary. That frame now only arms the sample, and the next frame
+  that does not itself cross the boundary is measured, matching the UE5 SDK.
+  Previously a frame's chance of being sampled grew with its duration, which
+  skewed heartbeat `frame_time_ms` percentiles toward long frames, and any gap
+  of 10 seconds or more (resume from background, a debugger break, a long load)
+  was reported as a 10000 ms frame. Heartbeats still fire about every 10
+  seconds; the wire format is unchanged.
+- An asynchronous flush now takes only a leading chunk of the event buffer,
+  sized from a per-event serialized-size estimate so its first serialization
+  normally fits under the payload limit (102,400 bytes by default). Previously
+  a flush serialized and gzipped the entire buffer (up to 10,000 events) on the
+  main thread before checking the payload size, then re-serialized each half
+  while splitting, all in one frame. A larger backlog now drains over
+  consecutive flushes while delivery succeeds; after a failed chunk the
+  remaining events wait for the normal flush triggers. The wire format and the
+  per-request server limits are unchanged.
+
+### Fixed
+
+- A second `TelemetrySDK` node that enters the scene tree while another node is
+  already the SDK instance (for example a scene node with an inspector API key
+  while the plugin's **Framedash** autoload is enabled) no longer starts its own
+  session. Previously it was queued for deletion but still initialized itself
+  in `_Ready()`, blocked up to 2.5 seconds draining when freed, and left
+  `TelemetrySDK.Instance` uninitialized, so `Track` calls were dropped. A code
+  `Initialize(...)` call still wins; otherwise a node with an API key now
+  initializes the instance with its inspector configuration through a deferred
+  call at the end of the frame it enters, and `Track` calls made before that
+  (for example in the main scene's `_Ready()`) are dropped with the
+  not-initialized warning. A node whose configuration is not used logs a
+  warning.
+- The "Event buffer full" warning is no longer pushed while the event buffer is
+  locked, so a custom logger that calls `Track` cannot wait on that lock.
+- Application pause (`NOTIFICATION_APPLICATION_PAUSED`, Android/iOS) now runs a
+  bounded synchronous `FlushBlocking` of at most 1000 ms instead of starting an
+  asynchronous flush that cannot progress while the app is suspended. The
+  budget is kept small because it blocks the main thread inside the roughly
+  5-second window iOS allows for backgrounding, which the game's own save work
+  also needs; on a slow network the send may not confirm in time. Events not
+  confirmed within the budget stay buffered and are sent after resume. Godot
+  still has no offline queue, so a background kill can lose events that were
+  not confirmed before suspension.
+- A 301 or 302 response is no longer retried. `HttpRequest` reports a redirect
+  it does not follow as a failed request, which the transport treated as a
+  network error and retried; it is now classified by its status like any other
+  3xx, so the batch is dropped immediately with a warning, as documented and
+  as the Unity and UE5 SDKs do. Redirects were never followed and still are
+  not.
+- The IP-literal URL used for the IPv4/IPv6 attempts keeps the percent escaping
+  of the configured endpoint. Previously an escaped path or query (for example
+  `%20` or `%26`) was unescaped when the host was rewritten, which changed the
+  request.
+- A failed asynchronous flush (retries exhausted, flush budget exhausted, or
+  owner node not in the scene tree) now logs that it is keeping N events in
+  memory for a later flush. Previously it logged "Dropping N events" even
+  though those events are handed back to the buffer.
+- A blocking flush (`FlushBlocking`, including the flush run when the app
+  pauses) that cannot confirm delivery within its time budget now logs one
+  warning with the number of events kept in memory, and the shutdown flush logs
+  one error with the number of events it drops. Previously, the pause flush
+  logged nothing.
+
+### Security
+
+- The editor heatmap no longer sends an `analytics:read` key taken from the
+  `FRAMEDASH_ANALYTICS_API_KEY` environment variable to whatever API base URL
+  the project settings name. Those settings live in a per-project file that
+  anyone who can change the project can change, and the heatmap restores its
+  data without a click, so opening a project could send the environment key to
+  a host named by that file. The environment key is now sent only to the
+  default origin (`https://app.framedash.dev`) or to a base URL that itself
+  comes from the new `FRAMEDASH_API_BASE_URL` environment variable, which
+  overrides the API base URL setting when set. A key typed into the heatmap
+  settings is sent to the configured base URL as before. Origins are compared
+  on scheme, host and port. The editor request does not follow redirects
+  (`MaxRedirects = 0`, unchanged), so a key is never repeated to a redirect
+  target.
+  Migration: a self-hosted setup that relied on the environment key together
+  with a base URL from the settings now sees a status message (and one log
+  warning) and no heatmap. Either type the key into the heatmap settings, or
+  set `FRAMEDASH_API_BASE_URL` to the base URL before launching the editor.
+- The editor heatmap keeps the existing 10,000-cell cap. It now also drops a
+  cell whose coordinates or weight are not finite, whose coordinates lie
+  outside +/-1e9 world units, or whose box is pushed outside that range by the
+  map bounds. The status line says how many cells were dropped.
+- Response bodies of event delivery are limited to 64 KiB, and a logged
+  failure body is cut to 500 characters with control characters replaced by
+  spaces. A response whose
+  body exceeds the limit is still classified by its HTTP status.
+
 ## [0.1.9] - 2026-11-04
 
 ### Added

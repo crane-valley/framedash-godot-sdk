@@ -48,6 +48,7 @@ namespace Framedash
         // Another autoload can initialize Framedash before this node enters the tree.
         // Keep that one request until the selected singleton reaches _Ready.
         private static PendingInitialization s_pendingInitialization;
+        private static volatile bool s_discarding;
         private bool _autoCreated;
         // A registered autoload can enter after callers have already received the fallback.
         // It must stay in the tree, but cannot run a second telemetry session.
@@ -75,7 +76,7 @@ namespace Framedash
         // gets captured into saved scenes/autoload state and would deserialize the
         // OLD value over this initializer after an addon upgrade, leaving the
         // X-SDK-Version header stale. Keep in sync with plugin.cfg (release gotcha).
-        public const string SdkVersion = "0.1.9";
+        public const string SdkVersion = "0.1.10";
         private string _playerId = "";
         [Export]
         public string PlayerId
@@ -184,6 +185,8 @@ namespace Framedash
         // (best-effort, no offline queue). Comfortably covers a healthy resolve + TLS +
         // POST round trip; the async runtime path keeps its own larger retry budget.
         private const int ShutdownDrainBudgetMs = 2500;
+        // A fifth of iOS's ~5 s backgrounding window, which the game's own save work shares.
+        private const int PauseFlushBudgetMs = 1000;
         // Retains the batch handed to the current in-flight async FlushAsync. A normal
         // flush dequeues its events into a fire-and-forget task; if quit races that send
         // (buffer already empty, task not yet resumed), synchronous teardown would lose
@@ -224,7 +227,7 @@ namespace Framedash
         // coherently. CameraAbsent means "no camera this frame".
         private long _cameraSnapshot = CameraMath.CameraAbsent;
         private const float HeartbeatIntervalSeconds = 10f;
-        private float _timeSinceLastHeartbeat;
+        private HeartbeatSampler _heartbeatSampler;
         // Manual-feed disk I/O accumulator (Godot exposes no engine I/O counters --
         // see PLANS.md "Storage/disk I/O metrics capture"). Recreated on every
         // (re-)init so a new session never inherits a stale window or "ever active"
@@ -380,6 +383,11 @@ namespace Framedash
         /// </summary>
         public static TelemetrySDK Initialize(string apiKey, string endpointUrl = null, string buildId = null, string playerId = null)
         {
+            if (s_discarding)
+            {
+                GD.PushWarning("[Framedash] A discarding shutdown is running; Initialize() ignored.");
+                return s_instance;
+            }
             var sdk = Instance;
             if (sdk == null)
             {
@@ -403,21 +411,124 @@ namespace Framedash
             return sdk;
         }
 
+        public bool ShutdownAndDiscard()
+        {
+            // Refused rather than deferred like Shutdown(): true must mean the stop already happened.
+            if (OS.GetThreadCallerId() != OS.GetMainThreadId())
+            {
+                GD.PushWarning("[Framedash] ShutdownAndDiscard must be called on the main thread; returning false.");
+                return false;
+            }
+            if (s_discarding) return false;
+            bool wasInitialized = _initialized;
+            if (!wasInitialized)
+            {
+                lock (s_instanceLock)
+                {
+                    if (s_pendingInitialization == null) return false;
+                }
+            }
+            s_discarding = true;
+            int discarded = 0;
+            Exception failure = null;
+            try
+            {
+                _initialized = false;
+                _shutdownCalled = true;
+                ApiKey = "";
+                if (wasInitialized)
+                {
+                    _transport.StopSending();
+                    _transport.Dispose();
+                    discarded = (_inFlightBatch?.Length ?? 0) + _buffer.DequeueAll().Length;
+                    _inFlightBatch = null;
+                }
+                lock (s_instanceLock)
+                {
+                    s_pendingInitialization = null;
+                }
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            s_discarding = false;
+            if (failure != null)
+            {
+                GD.PushError($"[Framedash] ShutdownAndDiscard() failed: {failure.Message}");
+                return false;
+            }
+            GD.Print($"[Framedash] SDK shut down; {discarded} unsent events discarded.");
+            return true;
+        }
+
+        private sealed class NodeConfiguration
+        {
+            private readonly string _apiKey;
+            private readonly string _endpointUrl;
+            private readonly string _buildId;
+            private readonly string _playerId;
+            private readonly bool _captureCameraRotation;
+            private readonly int _maxBatchSize;
+            private readonly int _eventBufferCapacity;
+            private readonly float _flushIntervalSeconds;
+            private readonly int _maxPayloadBytes;
+            private readonly int _httpTimeoutSeconds;
+            private readonly int _maxRetries;
+            private readonly bool _verboseLogging;
+            private readonly float _samplingRate;
+
+            internal NodeConfiguration(TelemetrySDK source)
+            {
+                _apiKey = source.ApiKey;
+                _endpointUrl = source.EndpointUrl;
+                _buildId = source.BuildId;
+                _playerId = source.PlayerId;
+                _captureCameraRotation = source.CaptureCameraRotation;
+                _maxBatchSize = source.MaxBatchSize;
+                _eventBufferCapacity = source.EventBufferCapacity;
+                _flushIntervalSeconds = source.FlushIntervalSeconds;
+                _maxPayloadBytes = source.MaxPayloadBytes;
+                _httpTimeoutSeconds = source.HttpTimeoutSeconds;
+                _maxRetries = source.MaxRetries;
+                _verboseLogging = source.VerboseLogging;
+                _samplingRate = source.SamplingRate;
+            }
+
+            internal void ApplyTo(TelemetrySDK target)
+            {
+                target.ApiKey = _apiKey;
+                target.EndpointUrl = _endpointUrl;
+                target.BuildId = _buildId;
+                target.PlayerId = _playerId;
+                target.CaptureCameraRotation = _captureCameraRotation;
+                target.MaxBatchSize = _maxBatchSize;
+                target.EventBufferCapacity = _eventBufferCapacity;
+                target.FlushIntervalSeconds = _flushIntervalSeconds;
+                target.MaxPayloadBytes = _maxPayloadBytes;
+                target.HttpTimeoutSeconds = _httpTimeoutSeconds;
+                target.MaxRetries = _maxRetries;
+                target.VerboseLogging = _verboseLogging;
+                target.SamplingRate = _samplingRate;
+            }
+        }
+
         private void CopyConfigurationFrom(TelemetrySDK source)
         {
-            ApiKey = source.ApiKey;
-            EndpointUrl = source.EndpointUrl;
-            BuildId = source.BuildId;
-            PlayerId = source.PlayerId;
-            CaptureCameraRotation = source.CaptureCameraRotation;
-            MaxBatchSize = source.MaxBatchSize;
-            EventBufferCapacity = source.EventBufferCapacity;
-            FlushIntervalSeconds = source.FlushIntervalSeconds;
-            MaxPayloadBytes = source.MaxPayloadBytes;
-            HttpTimeoutSeconds = source.HttpTimeoutSeconds;
-            MaxRetries = source.MaxRetries;
-            VerboseLogging = source.VerboseLogging;
-            SamplingRate = source.SamplingRate;
+            new NodeConfiguration(source).ApplyTo(this);
+        }
+
+        // Runs after the frame's autoload _Ready calls, so a code Initialize there keeps precedence.
+        private void AdoptConfiguration(NodeConfiguration configuration, string nodeName)
+        {
+            if (_initialized || _shutdownCalled)
+            {
+                GD.PushWarning($"[Framedash] TelemetrySDK node '{nodeName}' was ignored: the SDK instance '{Name}' is already initialized or shut down, so its configuration is not applied.");
+                return;
+            }
+            GD.Print($"[Framedash] TelemetrySDK node '{nodeName}' applied its configuration to the SDK instance '{Name}'.");
+            configuration.ApplyTo(this);
+            InitializeInternal();
         }
 
         public override void _EnterTree()
@@ -448,6 +559,24 @@ namespace Framedash
             }
             if (decision == AutoloadCollisionDecision.RejectIncoming)
             {
+                // Godot still runs _Ready on a node queued for free; without this it would start a
+                // second session from its own inspector key while Instance stays uninitialized.
+                _inactiveDuplicate = true;
+                TelemetrySDK existing = s_instance;
+                if (string.IsNullOrEmpty(ApiKey))
+                {
+                    GD.PushWarning($"[Framedash] TelemetrySDK node '{Name}' entered while '{existing.Name}' is the SDK instance; its configuration is ignored and the node is freed.");
+                }
+                else
+                {
+                    // This node is freed at the end of the frame, so the deferred call gets a copy.
+                    var configuration = new NodeConfiguration(this);
+                    string nodeName = Name;
+                    Callable.From(() =>
+                    {
+                        if (IsInstanceValid(existing)) existing.AdoptConfiguration(configuration, nodeName);
+                    }).CallDeferred();
+                }
                 QueueFree();
                 return;
             }
@@ -513,10 +642,8 @@ namespace Framedash
                 float realDelta = (nowUsec - _lastProcessTicksUsec) / 1_000_000f;
                 _lastProcessTicksUsec = nowUsec;
 
-                _timeSinceLastHeartbeat += realDelta;
-                if (_timeSinceLastHeartbeat >= HeartbeatIntervalSeconds)
+                if (_heartbeatSampler.Advance(realDelta, HeartbeatIntervalSeconds))
                 {
-                    _timeSinceLastHeartbeat = 0f;
                     TrackAutomated("perf_heartbeat");
                 }
 
@@ -636,7 +763,7 @@ namespace Framedash
             _cachedPlatform = FieldClamp.Truncate(OS.GetName() ?? "", FieldClamp.MaxPlatformLength);
             _cachedEngineVersion = FieldClamp.Truncate(ReadEngineVersion() ?? "", FieldClamp.MaxEngineVersionLength);
 
-            _timeSinceLastHeartbeat = 0f;
+            _heartbeatSampler = default;
             // Seed the real-time clocks so the first _Process tick measures a real delta
             // and the flush interval is counted from init, not from epoch 0.
             ulong nowUsec = Time.GetTicksUsec();

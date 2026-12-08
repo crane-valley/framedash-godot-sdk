@@ -45,6 +45,22 @@ namespace Framedash.Editor.Logic
                 || configuredOrigin.Port != effectiveOrigin.Port;
         }
 
+        public static bool IsSameOrigin(string firstUrl, string secondUrl)
+        {
+            if (HasUnsafeUrlCharacter(firstUrl) || HasUnsafeUrlCharacter(secondUrl))
+            {
+                return false;
+            }
+            if (!TryParseOrigin(firstUrl, out UrlOrigin first)
+                || !TryParseOrigin(secondUrl, out UrlOrigin second))
+            {
+                return false;
+            }
+            return first.Scheme == second.Scheme
+                && first.Host == second.Host
+                && first.Port == second.Port;
+        }
+
         private static bool HasUnsafeUrlCharacter(string url)
         {
             if (url == null)
@@ -90,7 +106,7 @@ namespace Framedash.Editor.Logic
             }
 
             string host;
-            string port = string.Empty;
+            string port = null;
             if (authority[0] == '[')
             {
                 int close = authority.IndexOf(']');
@@ -118,8 +134,6 @@ namespace Framedash.Editor.Logic
                 }
                 else
                 {
-                    // Keeping malformed raw port text makes it unequal to a valid origin
-                    // without introducing a parser-dependent fail-open path.
                     host = authority.Substring(0, colon);
                     port = authority.Substring(colon + 1);
                 }
@@ -128,11 +142,47 @@ namespace Framedash.Editor.Logic
             {
                 return false;
             }
-            if (port.Length == 0)
+            if (port == null)
             {
                 port = scheme == "https" ? "443" : "80";
             }
+            else if (!TryNormalizePort(port, out port))
+            {
+                return false;
+            }
             origin = new UrlOrigin(scheme, ToLowerAscii(host), port);
+            return true;
+        }
+
+        // Ports are compared as numbers ("0443" is 443), so the text is reduced to its canonical
+        // decimal form. Anything that is not 1..65535 in ASCII digits fails the parse, which
+        // every caller treats as a different origin.
+        private static bool TryNormalizePort(string text, out string normalized)
+        {
+            normalized = string.Empty;
+            if (text.Length == 0)
+            {
+                return false;
+            }
+            int value = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char character = text[i];
+                if (character < '0' || character > '9')
+                {
+                    return false;
+                }
+                value = value * 10 + (character - '0');
+                if (value > 65535)
+                {
+                    return false;
+                }
+            }
+            if (value == 0)
+            {
+                return false;
+            }
+            normalized = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             return true;
         }
 
